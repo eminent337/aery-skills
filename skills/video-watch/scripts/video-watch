@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""video-watch: Aery-native video inspection & tutorial-to-skill CLI.
+
+Built on the MIT stdlib core of bradautomates/claude-video, upgraded with
+contact-sheet tiling (--sheet), structured JSON (--json), yt-dlp Node runtime
+auto-retry, and a clean doctor check.
+
+Usage:
+  video-watch doctor [--json]
+  video-watch [watch] <url-or-local-path> [watch.py flags...]
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+WATCH_PY = SCRIPTS_DIR / "watch.py"
+
+HELP = """video-watch - Visual video analysis & tutorial-to-skill CLI (zero pip deps)
+
+Usage:
+  video-watch doctor [--json]
+  video-watch <url-or-local-path> [options]
+
+Common options:
+  --engine auto|local|gemini     Default: auto (gemini if GEMINI_API_KEY set, else local)
+  --detail transcript|efficient|balanced|token-burner
+  --sheet [CxR]                  Tile extracted frames into contact sheets (default 4x3)
+  --tile-width W                 Contact-sheet tile width in px (default 360)
+  --timestamps T1,T2,...         Grab exact cue frames (SS, MM:SS, HH:MM:SS)
+  --start T --end T              Focus on a specific interval
+  --resolution W                 Max frame width in px (default 512; use 1024 for code)
+  --no-whisper                   Captions only (skip transcription fallback)
+  --json                         Emit structured JSON report
+  --out-dir DIR                  Parent directory for disposable run folder
+
+Examples:
+  video-watch doctor --json
+  video-watch "https://youtube.com/watch?v=..." --engine local --sheet 4x3 --no-whisper
+  video-watch ./demo.mp4 --timestamps 0:05,0:22 --resolution 1024 --detail transcript
+"""
+
+
+def _ver(cmd: list[str]) -> str | None:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        text = (res.stdout or res.stderr).strip()
+        return text.splitlines()[0][:80] if text else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _has_drawtext(ffmpeg: str | None) -> bool:
+    if not ffmpeg:
+        return False
+    try:
+        res = subprocess.run([ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=10)
+        return res.returncode == 0 and bool(re.search(r"\bdrawtext\b", res.stdout + res.stderr))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def cmd_doctor(as_json: bool) -> int:
+    py_ok = sys.version_info >= (3, 10)
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    ytdlp = shutil.which("yt-dlp")
+    js = {name: shutil.which(name) for name in ("node", "deno", "bun")}
+    drawtext = _has_drawtext(ffmpeg)
+    # Boolean presence only — NEVER print key values.
+    keys = {
+        "GEMINI_API_KEY": bool(os.environ.get("GEMINI_API_KEY")),
+        "GROQ_API_KEY": bool(os.environ.get("GROQ_API_KEY")),
+        "OPENAI_API_KEY": bool(os.environ.get("OPENAI_API_KEY")),
+    }
+    report = {
+        "ok": py_ok and bool(ffmpeg) and bool(ffprobe) and bool(ytdlp),
+        "python": {"version": sys.version.split()[0], "ok": py_ok},
+        "ffmpeg": {"path": ffmpeg, "ok": bool(ffmpeg), "drawtext": drawtext},
+        "ffprobe": {"path": ffprobe, "ok": bool(ffprobe)},
+        "yt_dlp": {"path": ytdlp, "version": _ver([ytdlp, "--version"]) if ytdlp else None, "ok": bool(ytdlp)},
+        "js_runtimes": js,
+        "api_keys_present": keys,
+    }
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print("video-watch doctor")
+        print(f"  [{'ok' if py_ok else 'FAIL'}] Python {report['python']['version']} (requires >=3.10)")
+        print(f"  [{'ok' if ffmpeg else 'FAIL'}] ffmpeg: {ffmpeg or 'missing'} (drawtext={drawtext})")
+        print(f"  [{'ok' if ffprobe else 'FAIL'}] ffprobe: {ffprobe or 'missing'}")
+        print(f"  [{'ok' if ytdlp else 'FAIL'}] yt-dlp: {report['yt_dlp']['version'] or 'missing'}")
+        avail_js = [k for k, v in js.items() if v]
+        print(f"  [{'ok' if avail_js else 'warn'}] JS runtimes: {', '.join(avail_js) or 'none'}")
+        present_keys = [k for k, v in keys.items() if v]
+        print(f"  [info] API keys set: {', '.join(present_keys) or 'none (local engine ready)'}")
+    return 0 if report["ok"] else 1
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(HELP.strip())
+        sys.exit(0)
+    if args[0] == "doctor":
+        sys.exit(cmd_doctor("--json" in args[1:]))
+    if args[0] == "watch":
+        args = args[1:]
+    if not args:
+        print(HELP.strip(), file=sys.stderr)
+        sys.exit(2)
+    os.execvp(sys.executable, [sys.executable, str(WATCH_PY), *args])
+
+
+if __name__ == "__main__":
+    main()
