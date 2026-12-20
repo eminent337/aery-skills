@@ -35,6 +35,19 @@ $VW "<URL-or-local-path>" --engine local --detail balanced --sheet 4x3 --no-whis
 - If building a reusable skill from a tutorial, follow [references/tutorial-to-skill.md](references/tutorial-to-skill.md) and verify the new skill with `/skill audit`.
 - Delete the disposable `work_dir` when done (never delete the user's original local video).
 
+### Zero-LLM Vault Integration (Gemini & Cloud Whisper Keys)
+When the user wants zero-download Gemini video watching (`--engine gemini`) or cloud Whisper (`GROQ_API_KEY` / `OPENAI_API_KEY`):
+1. Check `vault(action="list", kind="secret")` first to see if `GEMINI_API_KEY` (or Whisper key) is already saved.
+2. If missing, proactively call `vault(action="request_secret", env_var="GEMINI_API_KEY", label="Gemini API Key", reason="Enable zero-download Gemini video watching in video-watch")` — never ask the user to paste keys in chat or create a plaintext `~/.config/watch/.env`.
+3. Run `video-watch` through Vault so the key stays in memory only:
+   ```text
+   vault(
+     action="run_with_secrets",
+     secrets=["GEMINI_API_KEY"],
+     command="~/.aery/skills/video-watch/scripts/video-watch \"<URL>\" --engine gemini --json"
+   )
+   ```
+
 ---
 
 ## 2. CLI Command Matrix
