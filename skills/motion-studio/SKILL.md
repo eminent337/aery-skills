@@ -19,7 +19,7 @@ Base CLI: `MOTION=.agents/skills/motion-studio/scripts/motion-studio`
 ### Turn 1: Doctor & Scaffold
 ```sh
 $MOTION doctor --json
-$MOTION init <dir> --preset landscape|vertical|square --title "<Title>" --subtitle "<Subtitle>" --duration 6 --fps 30
+$MOTION init <dir> --preset landscape|vertical|square --style dark|editorial --title "<Title>" --subtitle "<Subtitle>" --duration 6 --fps 30
 ```
 Edit `index.html`, `scene.css`, and `timeline.js` to tell the product story. Follow [references/motion-contract.md](references/motion-contract.md) (all motion is a pure function of `t`).
 
@@ -46,7 +46,7 @@ Verify the returned `ffprobe` metadata (`width`, `height`, `codec_name`, `durati
 | Command | Purpose | Key Flags |
 | :--- | :--- | :--- |
 | `motion-studio doctor` | Verify Node >=22 (WebSocket), Chromium, `ffmpeg`, `ffprobe`, NVENC | `--json` |
-| `motion-studio init <dir>` | Scaffold deterministic HTML/CSS/JS scene | `--preset landscape\|vertical\|square`, `--title`, `--subtitle`, `--duration`, `--fps` |
+| `motion-studio init <dir>` | Scaffold deterministic HTML/CSS/JS scene | `--preset landscape\|vertical\|square`, `--style dark\|editorial`, `--title`, `--subtitle`, `--duration`, `--fps` |
 | `motion-studio check <dir>` | Static validator for the 12-rule deterministic contract | `--json` |
 | `motion-studio preview <dir>` | Capture PNG keyframes via raw Chromium CDP | `--out <dir>`, `--at 0,25%,50%,75%,100%`, `--width`, `--height`, `--json` |
 | `motion-studio render <dir>` | Step frame-by-frame and pipe PNGs into `ffmpeg` | `--out <file.mp4>`, `--fps`, `--duration`, `--encoder auto\|x264\|nvenc`, `--crf`, `--no-check`, `--json` |

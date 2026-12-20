@@ -1,6 +1,6 @@
 {
   "name": "aery-skills",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Official on-demand skill registry for Aery agent",
   "repository": "https://github.com/eminent337/aery-skills",
   "skills": [
@@ -133,7 +133,7 @@
     },
     {
       "name": "motion-studio",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "description": "Use when creating, checking, previewing, or rendering deterministic HTML/CSS/JS motion graphics, product launch intros, animated explainers, title cards, captions, or vertical/square social video clips to MP4 locally via Chromium CDP and ffmpeg (zero telemetry, zero npm installs).",
       "category": "Media & Video",
       "author": "eminent337",
@@ -169,7 +169,7 @@
     },
     {
       "name": "video-watch",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "Use when watching, analyzing, summarizing, or extracting step-by-step workflows and skills from YouTube videos, Shorts, screen recordings, demos, or local video files using timestamped contact sheets, high-res cue frames, captions/Whisper, or Gemini video mode.",
       "category": "Media & Video",
       "author": "eminent337",

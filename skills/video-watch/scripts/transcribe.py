@@ -80,15 +80,45 @@ def parse_vtt(path: str) -> list[dict]:
     return [{k: s[k] for k in ('start', 'end', 'text')} for s in _dedupe(segments)]
 
 
+def _trim_word_overlap(prev_text: str, next_text: str, min_words: int = 2) -> str:
+    """Strip repeated trailing-to-leading words emitted by YouTube rolling captions."""
+    prev_words = prev_text.split()
+    next_words = next_text.split()
+    max_k = min(len(prev_words), len(next_words))
+    for k in range(max_k, min_words - 1, -1):
+        if prev_words[-k:] == next_words[:k]:
+            return ' '.join(next_words[k:])
+    return next_text
+
+
 def _dedupe(segments: list[dict]) -> list[dict]:
-    """Collapse only overlapping same-display duplicates; preserve repeated speech."""
+    """Collapse rolling/overlapping same-display duplicates; preserve repeated speech."""
     out = []
     for seg in segments:
-        if out and seg['start'] < out[-1]['end'] and seg.get('_display') == out[-1].get('_display'):
+        if out and seg['start'] <= out[-1]['end'] + 0.05 and seg.get('_display') == out[-1].get('_display'):
             previous = out[-1]
-            if seg['text'] == previous['text'] or seg['text'].startswith(previous['text'] + ' '):
-                previous['text'] = seg['text']
+            prev_text = previous['text']
+            cur_text = seg['text']
+            if cur_text == prev_text or prev_text.endswith(' ' + cur_text):
                 previous['end'] = max(previous['end'], seg['end'])
+                continue
+            if cur_text.startswith(prev_text + ' '):
+                suffix = cur_text[len(prev_text):].strip()
+                if not suffix:
+                    previous['end'] = max(previous['end'], seg['end'])
+                    continue
+                cur = dict(seg)
+                cur['text'] = suffix
+                out.append(cur)
+                continue
+            trimmed = _trim_word_overlap(prev_text, cur_text, min_words=2)
+            if trimmed != cur_text:
+                if not trimmed:
+                    previous['end'] = max(previous['end'], seg['end'])
+                    continue
+                cur = dict(seg)
+                cur['text'] = trimmed
+                out.append(cur)
                 continue
         out.append(dict(seg))
     return out
