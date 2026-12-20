@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+"""opp-tracker: Zero-dependency SQLite tracker and deterministic scorer for MSc/PhD scholarships and jobs."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+DEFAULT_DB_PATH = Path.home() / ".aery" / "data" / "opportunities.db"
+
+VALID_KINDS = ("msc", "phd", "job", "fellowship")
+VALID_FUNDING = ("full", "partial", "self-funded", "unknown")
+VALID_INTERNATIONAL = ("yes", "no", "unknown")
+VALID_STATUSES = (
+    "found",
+    "shortlisted",
+    "emailed",
+    "applied",
+    "interview",
+    "offer",
+    "rejected",
+    "expired",
+)
+
+TRACKING_QUERY_PARAMS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_id",
+    "fbclid",
+    "gclid",
+    "mc_cid",
+    "mc_eid",
+    "ref",
+    "ref_src",
+    "source",
+    "trk",
+    "trkInfo",
+}
+
+AGGREGATOR_DOMAINS = {
+    "opportunitiescorners.com",
+    "scholarshipregion.com",
+    "opportunitiesforyouth.org",
+    "brightscholarship.com",
+    "scholarshipsads.com",
+    "afterschoolafrica.com",
+    "youthopportunitieshub.com",
+    "opportunitydesk.org",
+}
+
+BOARD_DOMAINS = {
+    "euraxess.ec.europa.eu",
+    "academictransfer.com",
+    "findaphd.com",
+    "earthworks-jobs.com",
+    "reliefweb.int",
+    "jobs.ac.uk",
+    "linkedin.com",
+    "indeed.com",
+    "glassdoor.com",
+    "scholarshipdb.net",
+}
+
+OFFICIAL_SUFFIXES = (
+    ".edu",
+    ".ac.uk",
+    ".ac.nz",
+    ".edu.au",
+    ".ac.jp",
+    ".ac.kr",
+    ".ac.za",
+    ".ac.at",
+    ".gov",
+    ".int",
+    ".europa.eu",
+)
+
+OFFICIAL_DOMAINS = {
+    "ethz.ch",
+    "tudelft.nl",
+    "utwente.nl",
+    "itc.nl",
+    "ntnu.no",
+    "gfz-potsdam.de",
+    "gfz.de",
+    "wsl.ch",
+    "daad.de",
+    "esa.int",
+    "eumetsat.int",
+    "copernicus.eu",
+    "ubc.ca",
+    "mines.edu",
+    "curtin.edu.au",
+    "uwa.edu.au",
+    "srk.com",
+    "itascacg.com",
+    "rocscience.com",
+    "seequent.com",
+    "bentley.com",
+    "trimble.com",
+    "planet.com",
+    "maxar.com",
+    "iceye.com",
+    "esri.com",
+    "fugro.com",
+    "worley.com",
+}
+
+TARGET_REGIONS = {
+    "europe",
+    "eu",
+    "uk",
+    "united kingdom",
+    "canada",
+    "us",
+    "usa",
+    "united states",
+    "australia",
+    "germany",
+    "netherlands",
+    "switzerland",
+    "norway",
+    "sweden",
+    "finland",
+    "denmark",
+    "france",
+    "italy",
+    "austria",
+    "belgium",
+    "remote",
+    "global",
+}
+
+# Weighted keywords (score contribution capped at 35 total).
+KEYWORD_WEIGHTS: dict[str, int] = {
+    "insar": 8,
+    "sentinel": 6,
+    "sar": 5,
+    "google earth engine": 8,
+    "gee": 6,
+    "remote sensing": 6,
+    "earth observation": 6,
+    "geomechanics": 8,
+    "slope stability": 8,
+    "landslide": 6,
+    "subsidence": 6,
+    "deformation": 5,
+    "geomatics": 6,
+    "gis": 5,
+    "geospatial": 5,
+    "photogrammetry": 5,
+    "lidar": 5,
+    "dem": 4,
+    "geotechnical": 6,
+    "rock mechanics": 6,
+    "mining": 4,
+    "hydrology": 4,
+    "petroleum": 4,
+    "python": 3,
+    "rust": 4,
+    "typescript": 3,
+    "qgis": 4,
+    "gdal": 4,
+    "itasca": 5,
+    "rocscience": 5,
+}
+
+WATCH_URLS: list[dict[str, str]] = [
+    {"kind": "phd", "name": "EURAXESS Jobs & PhD", "url": "https://euraxess.ec.europa.eu/jobs/search"},
+    {"kind": "phd", "name": "AcademicTransfer NL", "url": "https://www.academictransfer.com/en/"},
+    {"kind": "phd", "name": "FindAPhD Earth & Geo", "url": "https://www.findaphd.com/phds/earth-sciences/"},
+    {"kind": "msc", "name": "Erasmus Mundus Catalogue", "url": "https://www.eacea.ec.europa.eu/scholarships/erasmus-mundus-catalogue_en"},
+    {"kind": "msc", "name": "DAAD Scholarship Database", "url": "https://www2.daad.de/deutschland/stipendium/datenbank/en/21148-scholarship-database/"},
+    {"kind": "msc", "name": "ITC Twente Scholarships", "url": "https://www.itc.nl/education/study-at-itc/scholarships-and-funding/"},
+    {"kind": "phd", "name": "GFZ Potsdam Career", "url": "https://www.gfz.de/en/career/job-offers"},
+    {"kind": "phd", "name": "TU Delft Vacancies", "url": "https://www.tudelft.nl/en/about-tu-delft/working-at-tu-delft/search-jobs"},
+    {"kind": "phd", "name": "ETH Zurich Jobs", "url": "https://jobs.ethz.ch/"},
+    {"kind": "job", "name": "EarthWorks-Jobs", "url": "https://www.earthworks-jobs.com/"},
+    {"kind": "job", "name": "ESA Careers", "url": "https://jobs.esa.int/"},
+    {"kind": "job", "name": "ReliefWeb Jobs (GIS)", "url": "https://reliefweb.int/jobs"},
+    {"kind": "job", "name": "EUMETSAT Careers", "url": "https://www.eumetsat.int/careers"},
+    {"kind": "job", "name": "ICEYE Careers", "url": "https://www.iceye.com/careers"},
+]
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS opportunities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedupe_key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    org TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    domain TEXT NOT NULL DEFAULT '',
+    domain_trust TEXT NOT NULL DEFAULT 'unknown',
+    region TEXT NOT NULL DEFAULT '',
+    funding TEXT NOT NULL DEFAULT 'unknown',
+    international TEXT NOT NULL DEFAULT 'unknown',
+    deadline TEXT NOT NULL DEFAULT '',
+    pi_name TEXT NOT NULL DEFAULT '',
+    pi_email TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    score INTEGER NOT NULL DEFAULT 0,
+    score_breakdown TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'found',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def today_date() -> dt.date:
+    return dt.date.today()
+
+
+def resolve_db_path(cli_db: str | None) -> Path:
+    if cli_db:
+        return Path(cli_db).expanduser()
+    env_db = os.environ.get("OPP_TRACKER_DB", "").strip()
+    if env_db:
+        return Path(env_db).expanduser()
+    return DEFAULT_DB_PATH
+
+
+def open_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute(SCHEMA_SQL)
+    conn.commit()
+    return conn
+
+
+def extract_domain(url: str) -> str:
+    if not url:
+        return ""
+    parsed = urlparse(url if "://" in url else f"https://{url}")
+    host = (parsed.hostname or "").lower().strip()
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def canonicalize_url(url: str) -> str:
+    if not url:
+        return ""
+    raw = url.strip()
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    scheme = (parsed.scheme or "https").lower()
+    netloc = parsed.netloc.lower()
+    if netloc.startswith("www."):
+        netloc = netloc[4:]
+    path = parsed.path.rstrip("/")
+    kept_params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if k.lower() not in TRACKING_QUERY_PARAMS and not k.lower().startswith("utm_")
+    ]
+    kept_params.sort()
+    query = urlencode(kept_params)
+    return urlunparse((scheme, netloc, path, "", query, ""))
+
+
+def make_dedupe_key(title: str, org: str, url: str) -> str:
+    canon = canonicalize_url(url)
+    if canon:
+        return f"url:{canon}"
+    norm_title = re.sub(r"\s+", " ", title.strip().lower())
+    norm_org = re.sub(r"\s+", " ", org.strip().lower())
+    return f"title:{norm_title}::{norm_org}"
+
+
+def classify_domain_trust(domain: str, verified_domain: bool = False) -> str:
+    if not domain:
+        return "official" if verified_domain else "unknown"
+    for agg in AGGREGATOR_DOMAINS:
+        if domain == agg or domain.endswith(f".{agg}"):
+            return "aggregator"
+    if verified_domain:
+        return "official"
+    for suffix in OFFICIAL_SUFFIXES:
+        if domain.endswith(suffix):
+            return "official"
+    for off in OFFICIAL_DOMAINS:
+        if domain == off or domain.endswith(f".{off}"):
+            return "official"
+    for brd in BOARD_DOMAINS:
+        if domain == brd or domain.endswith(f".{brd}"):
+            return "board"
+    return "unknown"
+
+
+def parse_tags(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    parts = [p.strip() for p in re.split(r"[,;]", raw) if p.strip()]
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in parts:
+        key = p.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def validate_deadline(deadline: str | None, allow_expired: bool = False) -> tuple[str, int | None]:
+    if not deadline:
+        return "", None
+    cleaned = deadline.strip().lower()
+    if cleaned in ("rolling", "open", "tbd"):
+        return "rolling", None
+    try:
+        d = dt.date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Invalid deadline '{deadline}'. Use YYYY-MM-DD or 'rolling'.") from exc
+    days_left = (d - today_date()).days
+    if days_left < 0 and not allow_expired:
+        raise ValueError(
+            f"Deadline {d.isoformat()} is already expired ({abs(days_left)} days ago). Pass --allow-expired to record it anyway."
+        )
+    return d.isoformat(), days_left
+
+
+def compute_score(
+    *,
+    title: str,
+    org: str,
+    kind: str,
+    domain: str,
+    domain_trust: str,
+    region: str,
+    funding: str,
+    international: str,
+    tags: list[str],
+    notes: str,
+    verified_domain: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    # 1. Funding (0-30)
+    funding_map = {"full": 30, "partial": 16, "unknown": 10, "self-funded": 0}
+    funding_pts = funding_map.get(funding, 10)
+
+    # 2. Domain / Skill Fit (0-35)
+    haystack = " ".join([title, org, " ".join(tags), notes]).lower()
+    matched_keywords: list[str] = []
+    raw_kw_pts = 0
+    for kw, weight in KEYWORD_WEIGHTS.items():
+        if len(kw) <= 3:
+            found = re.search(rf"\b{re.escape(kw)}\b", haystack) is not None
+        else:
+            found = kw in haystack
+        if found:
+            matched_keywords.append(kw)
+            raw_kw_pts += weight
+    skill_pts = min(35, raw_kw_pts)
+
+    # 3. Track & Region Fit (0-20)
+    track_pts = 10 if kind in VALID_KINDS else 0
+    region_lower = region.strip().lower()
+    if any(r in region_lower for r in TARGET_REGIONS):
+        region_pts = 10
+    elif region_lower:
+        region_pts = 5
+    else:
+        region_pts = 5
+    track_region_pts = track_pts + region_pts
+
+    # 4. Eligibility & Verification (0-15)
+    intl_map = {"yes": 10, "unknown": 5, "no": 0}
+    intl_pts = intl_map.get(international, 5)
+    verify_pts = 5 if (verified_domain or domain_trust == "official") else 0
+    elig_verify_pts = intl_pts + verify_pts
+
+    total = max(0, min(100, funding_pts + skill_pts + track_region_pts + elig_verify_pts))
+    breakdown = {
+        "funding": funding_pts,
+        "skill_fit": skill_pts,
+        "track_region": track_region_pts,
+        "eligibility_verification": elig_verify_pts,
+        "matched_keywords": sorted(matched_keywords),
+        "domain_trust": domain_trust,
+        "domain": domain,
+    }
+    return total, breakdown
+
+
+def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    try:
+        d["tags"] = json.loads(d.get("tags") or "[]")
+    except json.JSONDecodeError:
+        d["tags"] = []
+    try:
+        d["score_breakdown"] = json.loads(d.get("score_breakdown") or "{}")
+    except json.JSONDecodeError:
+        d["score_breakdown"] = {}
+    deadline = d.get("deadline") or ""
+    if deadline and deadline != "rolling":
+        try:
+            d["days_left"] = (dt.date.fromisoformat(deadline) - today_date()).days
+        except ValueError:
+            d["days_left"] = None
+    else:
+        d["days_left"] = None
+    return d
+
+
+def print_table(rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        print("No matching opportunities found.")
+        return
+    print("| ID | Score | Kind | Funding | Deadline | Trust | Status | Title | Org |")
+    print("|---:|---:|:---|:---|:---|:---|:---|:---|:---|")
+    for r in rows:
+        dl = r["deadline"] or "-"
+        if r.get("days_left") is not None and r["deadline"] != "rolling":
+            dl = f"{dl} ({r['days_left']}d)"
+        title = r["title"].replace("|", "/")
+        org = r["org"].replace("|", "/")
+        print(
+            f"| {r['id']} | {r['score']} | {r['kind']} | {r['funding']} | {dl} | "
+            f"{r['domain_trust']} | {r['status']} | {title} | {org} |"
+        )
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    db_path = resolve_db_path(args.db)
+    py_ok = sys.version_info >= (3, 10)
+    db_exists = db_path.exists()
+    counts: dict[str, int] = {}
+    total = 0
+    if db_exists:
+        conn = open_db(db_path)
+        try:
+            cur = conn.execute("SELECT status, COUNT(*) FROM opportunities GROUP BY status")
+            counts = {r[0]: r[1] for r in cur.fetchall()}
+            total = sum(counts.values())
+        finally:
+            conn.close()
+    payload = {
+        "ok": py_ok,
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "python_ok": py_ok,
+        "sqlite3": sqlite3.sqlite_version,
+        "db_path": str(db_path),
+        "db_exists": db_exists,
+        "total_opportunities": total,
+        "by_status": counts,
+        "today": today_date().isoformat(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"opp-tracker doctor | python={payload['python']} | sqlite={payload['sqlite3']} | "
+            f"db={payload['db_path']} ({'exists' if db_exists else 'new'}) | total={total}"
+        )
+    return 0 if py_ok else 1
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    domain = extract_domain(args.url or "")
+    trust = classify_domain_trust(domain, verified_domain=args.verified_domain)
+    tags = parse_tags(args.tags)
+    score, breakdown = compute_score(
+        title=args.title,
+        org=args.org,
+        kind=args.kind,
+        domain=domain,
+        domain_trust=trust,
+        region=args.region or "",
+        funding=args.funding,
+        international=args.international,
+        tags=tags,
+        notes=args.notes or "",
+        verified_domain=args.verified_domain,
+    )
+    warnings: list[str] = []
+    if trust == "aggregator":
+        warnings.append(
+            f"Aggregator blog detected ({domain}). Verify deadline, funding, and email on the official university/agency domain before applying or emailing."
+        )
+    result = {"score": score, "domain_trust": trust, "breakdown": breakdown, "warnings": warnings}
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Score: {score}/100 (trust={trust})")
+        print(
+            f"  funding={breakdown['funding']}/30  skill_fit={breakdown['skill_fit']}/35  "
+            f"track_region={breakdown['track_region']}/20  elig_verify={breakdown['eligibility_verification']}/15"
+        )
+        if breakdown["matched_keywords"]:
+            print(f"  matched: {', '.join(breakdown['matched_keywords'])}")
+        for w in warnings:
+            print(f"  WARNING: {w}")
+    return 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    try:
+        deadline, days_left = validate_deadline(args.deadline, allow_expired=args.allow_expired)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    canon_url = canonicalize_url(args.url or "")
+    domain = extract_domain(canon_url)
+    trust = classify_domain_trust(domain, verified_domain=args.verified_domain)
+    tags = parse_tags(args.tags)
+    score, breakdown = compute_score(
+        title=args.title,
+        org=args.org,
+        kind=args.kind,
+        domain=domain,
+        domain_trust=trust,
+        region=args.region or "",
+        funding=args.funding,
+        international=args.international,
+        tags=tags,
+        notes=args.notes or "",
+        verified_domain=args.verified_domain,
+    )
+    dedupe_key = make_dedupe_key(args.title, args.org, canon_url)
+    ts = now_iso()
+
+    warnings: list[str] = []
+    if trust == "aggregator":
+        warnings.append(
+            f"Aggregator blog detected ({domain}). Verify deadline, funding, and email on the official university/agency domain before trusting."
+        )
+    if days_left is not None and 0 <= days_left <= 14:
+        warnings.append(f"Deadline is URGENT ({days_left} days left: {deadline}).")
+
+    db_path = resolve_db_path(args.db)
+    conn = open_db(db_path)
+    try:
+        existing = conn.execute(
+            "SELECT id, status, created_at FROM opportunities WHERE dedupe_key = ?", (dedupe_key,)
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE opportunities
+                SET title=?, org=?, kind=?, url=?, domain=?, domain_trust=?, region=?,
+                    funding=?, international=?, deadline=?, pi_name=?, pi_email=?,
+                    tags=?, notes=?, score=?, score_breakdown=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    args.title.strip(),
+                    args.org.strip(),
+                    args.kind,
+                    canon_url,
+                    domain,
+                    trust,
+                    (args.region or "").strip(),
+                    args.funding,
+                    args.international,
+                    deadline,
+                    (args.pi_name or "").strip(),
+                    (args.pi_email or "").strip(),
+                    json.dumps(tags),
+                    (args.notes or "").strip(),
+                    score,
+                    json.dumps(breakdown),
+                    ts,
+                    existing["id"],
+                ),
+            )
+            action = "updated"
+            row_id = int(existing["id"])
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO opportunities (
+                    dedupe_key, title, org, kind, url, domain, domain_trust, region,
+                    funding, international, deadline, pi_name, pi_email, tags, notes,
+                    score, score_breakdown, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'found', ?, ?)
+                """,
+                (
+                    dedupe_key,
+                    args.title.strip(),
+                    args.org.strip(),
+                    args.kind,
+                    canon_url,
+                    domain,
+                    trust,
+                    (args.region or "").strip(),
+                    args.funding,
+                    args.international,
+                    deadline,
+                    (args.pi_name or "").strip(),
+                    (args.pi_email or "").strip(),
+                    json.dumps(tags),
+                    (args.notes or "").strip(),
+                    score,
+                    json.dumps(breakdown),
+                    ts,
+                    ts,
+                ),
+            )
+            action = "inserted"
+            row_id = int(cur.lastrowid)
+        conn.commit()
+        saved = row_to_dict(
+            conn.execute("SELECT * FROM opportunities WHERE id = ?", (row_id,)).fetchone()
+        )
+    finally:
+        conn.close()
+
+    payload = {"ok": True, "action": action, "id": row_id, "opportunity": saved, "warnings": warnings}
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"{action.upper()} #{row_id}: {saved['title']} — {saved['org']} "
+            f"[score={saved['score']}, kind={saved['kind']}, funding={saved['funding']}, trust={saved['domain_trust']}]"
+        )
+        for w in warnings:
+            print(f"  WARNING: {w}")
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    db_path = resolve_db_path(args.db)
+    conn = open_db(db_path)
+    try:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if args.kind:
+            clauses.append("kind = ?")
+            params.append(args.kind)
+        if args.status:
+            clauses.append("status = ?")
+            params.append(args.status)
+        elif not args.include_expired:
+            clauses.append("status != 'expired'")
+        if args.funding:
+            clauses.append("funding = ?")
+            params.append(args.funding)
+        if args.min_score is not None:
+            clauses.append("score >= ?")
+            params.append(args.min_score)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM opportunities {where} ORDER BY score DESC, CASE WHEN deadline='' OR deadline='rolling' THEN 1 ELSE 0 END, deadline ASC"
+        rows = [row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+    if args.due_within is not None:
+        rows = [
+            r
+            for r in rows
+            if r["days_left"] is not None and 0 <= r["days_left"] <= args.due_within
+        ]
+    if args.json:
+        print(json.dumps({"ok": True, "count": len(rows), "opportunities": rows}, indent=2))
+    else:
+        print_table(rows)
+    return 0
+
+
+def cmd_deadlines(args: argparse.Namespace) -> int:
+    db_path = resolve_db_path(args.db)
+    conn = open_db(db_path)
+    try:
+        rows = [
+            row_to_dict(r)
+            for r in conn.execute(
+                "SELECT * FROM opportunities WHERE status IN ('found', 'shortlisted', 'emailed') ORDER BY deadline ASC, score DESC"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    selected: list[dict[str, Any]] = []
+    for r in rows:
+        if r["deadline"] == "rolling":
+            if args.include_rolling:
+                r["urgency"] = "OPEN"
+                selected.append(r)
+            continue
+        days_left = r.get("days_left")
+        if days_left is None or days_left < 0 or days_left > args.days:
+            continue
+        r["urgency"] = "URGENT" if days_left <= 14 else ("UPCOMING" if days_left <= 30 else "OPEN")
+        selected.append(r)
+
+    if args.json:
+        print(json.dumps({"ok": True, "days": args.days, "count": len(selected), "deadlines": selected}, indent=2))
+    else:
+        if not selected:
+            print(f"No open deadlines within {args.days} days.")
+            return 0
+        print("| Urgency | Deadline | Days | ID | Score | Title | Org | Status |")
+        print("|:---|:---|---:|---:|---:|:---|:---|:---|")
+        for r in selected:
+            days_str = "-" if r["days_left"] is None else str(r["days_left"])
+            print(
+                f"| {r['urgency']} | {r['deadline']} | {days_str} | {r['id']} | "
+                f"{r['score']} | {r['title'].replace('|', '/')} | {r['org'].replace('|', '/')} | {r['status']} |"
+            )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    db_path = resolve_db_path(args.db)
+    conn = open_db(db_path)
+    try:
+        row = conn.execute("SELECT * FROM opportunities WHERE id = ?", (args.id,)).fetchone()
+        if not row:
+            msg = f"Opportunity #{args.id} not found."
+            print(json.dumps({"ok": False, "error": msg}) if args.json else f"Error: {msg}", file=sys.stderr if not args.json else sys.stdout)
+            return 1
+        notes = row["notes"] or ""
+        if args.notes:
+            stamp = today_date().isoformat()
+            notes = f"{notes}\n[{stamp}] {args.notes.strip()}".strip()
+        conn.execute(
+            "UPDATE opportunities SET status = ?, notes = ?, updated_at = ? WHERE id = ?",
+            (args.new_status, notes, now_iso(), args.id),
+        )
+        conn.commit()
+        updated = row_to_dict(conn.execute("SELECT * FROM opportunities WHERE id = ?", (args.id,)).fetchone())
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps({"ok": True, "opportunity": updated}, indent=2))
+    else:
+        print(f"Updated #{args.id} -> {args.new_status}: {updated['title']} ({updated['org']})")
+    return 0
+
+
+def cmd_prune_expired(args: argparse.Namespace) -> int:
+    today = today_date()
+    db_path = resolve_db_path(args.db)
+    conn = open_db(db_path)
+    pruned_ids: list[int] = []
+    try:
+        rows = conn.execute(
+            "SELECT id, deadline FROM opportunities WHERE status IN ('found', 'shortlisted')"
+        ).fetchall()
+        ts = now_iso()
+        for r in rows:
+            dl = (r["deadline"] or "").strip()
+            if not dl or dl == "rolling":
+                continue
+            try:
+                if dt.date.fromisoformat(dl) < today:
+                    conn.execute(
+                        "UPDATE opportunities SET status='expired', updated_at=? WHERE id=?",
+                        (ts, r["id"]),
+                    )
+                    pruned_ids.append(int(r["id"]))
+            except ValueError:
+                continue
+        conn.commit()
+    finally:
+        conn.close()
+    payload = {"ok": True, "pruned_count": len(pruned_ids), "pruned_ids": pruned_ids}
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Pruned {len(pruned_ids)} expired opportunities" + (f": {pruned_ids}" if pruned_ids else "."))
+    return 0
+
+
+def cmd_export_handoff(args: argparse.Namespace) -> int:
+    db_path = resolve_db_path(args.db)
+    conn = open_db(db_path)
+    try:
+        row = conn.execute("SELECT * FROM opportunities WHERE id = ?", (args.id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        msg = f"Opportunity #{args.id} not found."
+        print(json.dumps({"ok": False, "error": msg}) if args.json else f"Error: {msg}", file=sys.stderr if not args.json else sys.stdout)
+        return 1
+    opp = row_to_dict(row)
+    recipient = opp["pi_email"] or "(verify official contact email on org page)"
+    matched = opp["score_breakdown"].get("matched_keywords", [])
+    summary = (
+        f"Draft outreach for {opp['kind'].upper()} ({opp['score']}/100): "
+        f"{opp['title']} at {opp['org']}"
+    )
+    payload = {
+        "from_handle": "jobbot",
+        "handle": "mailbot",
+        "summary": summary,
+        "payload": {
+            "opportunity_id": opp["id"],
+            "title": opp["title"],
+            "org": opp["org"],
+            "kind": opp["kind"],
+            "url": opp["url"],
+            "domain_trust": opp["domain_trust"],
+            "funding": opp["funding"],
+            "deadline": opp["deadline"] or "rolling/unlisted",
+            "pi_name": opp["pi_name"],
+            "to": opp["pi_email"],
+            "score": opp["score"],
+            "pitch_hooks": matched,
+            "notes": opp["notes"],
+            "safety": "draft-only; verify recipient email is not the owner before drafting",
+        },
+    }
+    if args.json:
+        print(json.dumps({"ok": True, "handoff": payload}, indent=2))
+    else:
+        print(f"Summary: {summary}")
+        print(f"To: {recipient}" + (f" ({opp['pi_name']})" if opp["pi_name"] else ""))
+        print(f"URL: {opp['url'] or '-'} (trust={opp['domain_trust']})")
+        print(f"Deadline: {opp['deadline'] or 'unlisted'} | Funding: {opp['funding']}")
+        if matched:
+            print(f"Pitch hooks: {', '.join(matched)}")
+        print("Call: bot(action=\"handoff\", from_handle=\"jobbot\", handle=\"mailbot\", summary=..., payload=...)")
+    return 0
+
+
+def cmd_export_csv(args: argparse.Namespace) -> int:
+    db_path = resolve_db_path(args.db)
+    out_path = Path(args.out_path).expanduser()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = open_db(db_path)
+    try:
+        rows = [row_to_dict(r) for r in conn.execute("SELECT * FROM opportunities ORDER BY score DESC, id ASC").fetchall()]
+    finally:
+        conn.close()
+    fieldnames = [
+        "id", "score", "kind", "status", "title", "org", "region", "funding",
+        "international", "deadline", "days_left", "domain_trust", "url",
+        "pi_name", "pi_email", "tags", "notes", "created_at", "updated_at",
+    ]
+    with out_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in rows:
+            out_row = {k: r.get(k, "") for k in fieldnames}
+            out_row["tags"] = ", ".join(r.get("tags") or [])
+            writer.writerow(out_row)
+    print(f"Exported {len(rows)} rows to {out_path}")
+    return 0
+
+
+def cmd_watch_urls(args: argparse.Namespace) -> int:
+    if args.kind == "all":
+        items = WATCH_URLS
+    else:
+        items = [w for w in WATCH_URLS if w["kind"] == args.kind]
+    if args.json:
+        print(json.dumps({"ok": True, "count": len(items), "sources": items}, indent=2))
+    else:
+        for w in items:
+            print(f"- [{w['kind']}] {w['name']}: {w['url']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="opp-tracker",
+        description="Deterministic SQLite tracker and scorer for MSc/PhD scholarships and GIS/InSAR/geomechanics jobs.",
+    )
+    parser.add_argument("--db", help=f"SQLite DB path (default: {DEFAULT_DB_PATH} or $OPP_TRACKER_DB)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Check Python, sqlite3, and database status")
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    def add_scoring_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--title", required=True)
+        p.add_argument("--org", required=True)
+        p.add_argument("--kind", required=True, choices=VALID_KINDS)
+        p.add_argument("--url", default="")
+        p.add_argument("--region", default="")
+        p.add_argument("--funding", default="unknown", choices=VALID_FUNDING)
+        p.add_argument("--international", default="unknown", choices=VALID_INTERNATIONAL)
+        p.add_argument("--tags", default="")
+        p.add_argument("--notes", default="")
+        p.add_argument("--verified-domain", action="store_true")
+        p.add_argument("--json", action="store_true")
+
+    p_score = sub.add_parser("score", help="Dry-run deterministic 0-100 score calculation")
+    add_scoring_args(p_score)
+    p_score.set_defaults(func=cmd_score)
+
+    p_add = sub.add_parser("add", help="Validate, score, and upsert an opportunity")
+    add_scoring_args(p_add)
+    p_add.add_argument("--deadline", default="")
+    p_add.add_argument("--pi-name", default="")
+    p_add.add_argument("--pi-email", default="")
+    p_add.add_argument("--allow-expired", action="store_true")
+    p_add.set_defaults(func=cmd_add)
+
+    p_list = sub.add_parser("list", help="List tracked opportunities with filters")
+    p_list.add_argument("--kind", choices=VALID_KINDS)
+    p_list.add_argument("--status", choices=VALID_STATUSES)
+    p_list.add_argument("--funding", choices=VALID_FUNDING)
+    p_list.add_argument("--min-score", type=int)
+    p_list.add_argument("--due-within", type=int)
+    p_list.add_argument("--include-expired", action="store_true")
+    p_list.add_argument("--json", action="store_true")
+    p_list.set_defaults(func=cmd_list)
+
+    p_dl = sub.add_parser("deadlines", help="Show upcoming open deadlines")
+    p_dl.add_argument("--days", type=int, default=30)
+    p_dl.add_argument("--include-rolling", action="store_true")
+    p_dl.add_argument("--json", action="store_true")
+    p_dl.set_defaults(func=cmd_deadlines)
+
+    p_st = sub.add_parser("status", help="Update opportunity lifecycle status")
+    p_st.add_argument("id", type=int)
+    p_st.add_argument("new_status", choices=VALID_STATUSES)
+    p_st.add_argument("--notes", default="")
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(func=cmd_status)
+
+    p_pr = sub.add_parser("prune-expired", help="Mark past-deadline open rows as expired")
+    p_pr.add_argument("--json", action="store_true")
+    p_pr.set_defaults(func=cmd_prune_expired)
+
+    p_ho = sub.add_parser("export-handoff", help="Export @mailbot handoff summary and payload")
+    p_ho.add_argument("id", type=int)
+    p_ho.add_argument("--json", action="store_true")
+    p_ho.set_defaults(func=cmd_export_handoff)
+
+    p_csv = sub.add_parser("export-csv", help="Export tracked opportunities to CSV")
+    p_csv.add_argument("out_path")
+    p_csv.set_defaults(func=cmd_export_csv)
+
+    p_wu = sub.add_parser("watch-urls", help="List curated primary portals for proactivity_watch")
+    p_wu.add_argument("--kind", default="all", choices=("msc", "phd", "job", "all"))
+    p_wu.add_argument("--json", action="store_true")
+    p_wu.set_defaults(func=cmd_watch_urls)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

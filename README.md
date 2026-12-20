@@ -17,6 +17,7 @@ Aery keeps its core binary lean and lightweight. Skills are distributed and disc
 | [`cybersec`](skills/cybersec) | Security | `1.0.0` | Inspect codebases for vulnerabilities, audit host posture, triage logs, and apply defensive hardening recipes. |
 | [`linux-ops`](skills/linux-ops) | Systems & DevOps | `1.0.0` | Generate systemd background services, configure process watchdogs, and inspect Linux service health. |
 | [`perf-opt`](skills/perf-opt) | Performance & Profiling | `1.0.0` | Profile CPU/memory usage, diagnose memory leaks, measure event loop lag, and benchmark throughput. |
+| [`scholarship-job-scout`](skills/scholarship-job-scout) | Career & Research | `1.0.0` | Discover, verify, score, and track funded MSc/PhD scholarships, active PIs, and GIS/EO/InSAR/geomechanics jobs with zero-dep SQLite `opp-tracker`. |
 
 ---
 

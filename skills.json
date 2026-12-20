@@ -1,6 +1,6 @@
 {
   "name": "aery-skills",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "Official on-demand skill registry for Aery agent",
   "repository": "https://github.com/eminent337/aery-skills",
   "skills": [
@@ -165,6 +165,18 @@
       "entry": "SKILL.md",
       "scripts": [
         "scripts/perf-opt"
+      ]
+    },
+    {
+      "name": "scholarship-job-scout",
+      "version": "1.0.0",
+      "description": "Use when searching, verifying, scoring, or tracking funded MSc/PhD scholarships, research fellowships, active PIs/professors, or GIS/Earth Observation/InSAR/geomechanics jobs. Provides the zero-dep SQLite opp-tracker CLI, curated primary sources, aggregator spam filtering, and @mailbot outreach handoffs.",
+      "category": "Career & Research",
+      "author": "eminent337",
+      "path": "skills/scholarship-job-scout",
+      "entry": "SKILL.md",
+      "scripts": [
+        "scripts/opp-tracker"
       ]
     },
     {
