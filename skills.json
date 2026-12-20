@@ -1,6 +1,6 @@
 {
   "name": "aery-skills",
-  "version": "2.3.1",
+  "version": "2.3.2",
   "description": "Official on-demand skill registry for Aery agent",
   "repository": "https://github.com/eminent337/aery-skills",
   "skills": [
@@ -181,7 +181,7 @@
     },
     {
       "name": "video-watch",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "description": "Use when watching, analyzing, summarizing, or extracting step-by-step workflows and skills from YouTube videos, Shorts, screen recordings, demos, or local video files using timestamped contact sheets, high-res cue frames, captions/Whisper, or Gemini video mode.",
       "category": "Media & Video",
       "author": "eminent337",
