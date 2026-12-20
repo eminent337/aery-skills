@@ -1,6 +1,6 @@
 {
   "name": "aery-skills",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Official on-demand skill registry for Aery agent",
   "repository": "https://github.com/eminent337/aery-skills",
   "skills": [
@@ -29,9 +29,21 @@
       ]
     },
     {
+      "name": "archify",
+      "version": "2.0.0",
+      "description": "Use when visualizing codebases, systems, PR diffs, or plans as validated standalone HTML/SVG diagrams (architecture, workflow, sequence, dataflow, lifecycle, ERD, class, tree, timeline, waterfall), running local repository coupling/cycle analysis, or building on-demand explainer pages.",
+      "category": "Architecture & Diagrams",
+      "author": "eminent337",
+      "path": "skills/archify",
+      "entry": "SKILL.md",
+      "scripts": [
+        "scripts/archify"
+      ]
+    },
+    {
       "name": "cybersec",
-      "version": "1.0.0",
-      "description": "Use when inspecting codebases for vulnerabilities, auditing host posture, triaging web/auth logs, auditing supply chain dependencies, or applying defensive security hardening patch recipes.",
+      "version": "2.0.0",
+      "description": "Use when inspecting codebases for vulnerabilities, auditing diffs/PRs, running trust-boundary security audits, auditing host posture or supply chain dependencies, triaging web/auth logs, or applying defensive security hardening patch recipes.",
       "category": "Security & Vulnerability",
       "author": "eminent337",
       "path": "skills/cybersec",
@@ -39,6 +51,39 @@
       "scripts": [
         "scripts/cybersec"
       ]
+    },
+    {
+      "name": "frontend-design-system",
+      "version": "2.0.0",
+      "description": "Use when designing, building, auditing, polishing, or unslopping web UIs, dashboards, landing pages, design tokens, component libraries, or DESIGN.md systems. Ships zero-telemetry CLI engines for BM25 design-system/token search (ui-studio search), mechanical anti-slop linting (ui-studio sloplint), WCAG contrast verification (ui-studio contrast), live snapshots, and Unslop morph stories.",
+      "category": "Frontend & Design",
+      "author": "eminent337",
+      "path": "skills/frontend-design-system",
+      "entry": "SKILL.md",
+      "scripts": [
+        "scripts/ui-studio",
+        "scripts/contrast_audit.py"
+      ]
+    },
+    {
+      "name": "geospatial-gee-aerynel",
+      "version": "1.0.0",
+      "description": "Use when running Google Earth Engine (GEE) analysis, Sentinel-1/2 or DEM workflows, InSAR/geomechanics solvers, or controlling Aerynel Desktop's local MCP bridge (http://127.0.0.1:47821).",
+      "category": "Geospatial & Earth Observation",
+      "author": "eminent337",
+      "path": "skills/geospatial-gee-aerynel",
+      "entry": "SKILL.md",
+      "scripts": []
+    },
+    {
+      "name": "gmail-outreach-triage",
+      "version": "1.0.0",
+      "description": "Use when triaging Gmail threads, verifying recipients in quoted replies, drafting academic/professor/scholarship/job outreach emails, or managing @mailbot draft-only approvals.",
+      "category": "Email & Outreach",
+      "author": "eminent337",
+      "path": "skills/gmail-outreach-triage",
+      "entry": "SKILL.md",
+      "scripts": []
     },
     {
       "name": "leanai",
@@ -51,6 +96,16 @@
       "scripts": [
         "scripts/leanai"
       ]
+    },
+    {
+      "name": "linkedin-demo-studio",
+      "version": "1.0.0",
+      "description": "Use when recording live GPU 60fps Hyprland product demo videos, editing LinkedIn showcase clips with ffmpeg, or drafting and publishing LinkedIn posts via Aery's logged-in profile.",
+      "category": "Media & Demos",
+      "author": "eminent337",
+      "path": "skills/linkedin-demo-studio",
+      "entry": "SKILL.md",
+      "scripts": []
     },
     {
       "name": "linux-ops",
@@ -77,6 +132,30 @@
       ]
     },
     {
+      "name": "motion-studio",
+      "version": "1.0.0",
+      "description": "Use when creating, checking, previewing, or rendering deterministic HTML/CSS/JS motion graphics, product launch intros, animated explainers, title cards, captions, or vertical/square social video clips to MP4 locally via Chromium CDP and ffmpeg (zero telemetry, zero npm installs).",
+      "category": "Media & Video",
+      "author": "eminent337",
+      "path": "skills/motion-studio",
+      "entry": "SKILL.md",
+      "scripts": [
+        "scripts/motion-studio"
+      ]
+    },
+    {
+      "name": "office-docs",
+      "version": "1.1.0",
+      "description": "Use when creating, editing, converting, extracting, or visually verifying Office deliverables (.docx, .pptx, .xlsx) or PDFs (.pdf).",
+      "category": "Documents & Office",
+      "author": "eminent337",
+      "path": "skills/office-docs",
+      "entry": "SKILL.md",
+      "scripts": [
+        "scripts/verify_office_doc.py"
+      ]
+    },
+    {
       "name": "perf-opt",
       "version": "1.0.0",
       "description": "Use when profiling process CPU or memory usage, diagnosing memory leaks, measuring event loop lag, or benchmarking execution throughput.",
@@ -86,6 +165,18 @@
       "entry": "SKILL.md",
       "scripts": [
         "scripts/perf-opt"
+      ]
+    },
+    {
+      "name": "yagni-guard",
+      "version": "1.0.0",
+      "description": "Use when writing, fixing, refactoring, or reviewing code and you want the smallest complete change; when the user says \"ponytail\", \"be lazy\", \"simplest solution\", \"yagni\", or complains about over-engineering or bloat; or before finishing any task to score the diff for bloat. Levels lite, full (default), ultra.",
+      "category": "Code Quality & Review",
+      "author": "eminent337",
+      "path": "skills/yagni-guard",
+      "entry": "SKILL.md",
+      "scripts": [
+        "scripts/diff-bloat"
       ]
     }
   ]

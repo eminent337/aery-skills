@@ -2356,12 +2356,52 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_cf_audit(argv: list[str]) -> int | None:
+    """Delegate Cloudflare security-audit-skill subcommands cleanly."""
+    if not argv:
+        return None
+    sub = argv[0]
+    cf_dir = Path(__file__).resolve().parent / "cf-audit"
+    if sub == "advise":
+        if len(argv) < 2 or argv[1] in ("-h", "--help"):
+            os.execvp("node", ["node", str(cf_dir / "advise.cjs"), "--help"])
+        repo = argv[1]
+        rest = argv[2:]
+        cmd = ["node", str(cf_dir / "advise.cjs"), *([repo] if repo.startswith("-") else ["--repo", repo]), *rest]
+        os.execvp("node", cmd)
+    if sub == "plan-units":
+        if len(argv) < 2 or argv[1] in ("-h", "--help"):
+            os.execvp("node", ["node", str(cf_dir / "unit-review" / "plan-units.cjs"), "--help"])
+        repo = argv[1]
+        rest = argv[2:]
+        cmd = ["node", str(cf_dir / "unit-review" / "plan-units.cjs"), *([repo] if repo.startswith("-") else ["--repo", repo]), *rest]
+        os.execvp("node", cmd)
+    if sub == "diff-packet":
+        os.execvp("node", ["node", str(cf_dir / "diff-review" / "build-packet.cjs"), *argv[1:]])
+    if sub == "validate":
+        os.execvp("node", ["node", str(cf_dir / "validate-findings.cjs"), *argv[1:]])
+    return None
+
+
 def main(argv=None) -> int:
     """Main entrypoint for cybersec CLI."""
-    parser = build_parser()
-
     if argv is None:
         argv = sys.argv[1:]
+
+    if argv and argv[0] in ("-h", "--help") and len(argv) == 1:
+        parser = build_parser()
+        parser.print_help()
+        print("\nCloudflare trust-boundary audit subcommands (pass-through to scripts/cf-audit/):")
+        print("  advise <repo> [args...]       Plan audit workflow, scope, cost, and warnings")
+        print("  plan-units <repo> [args...]   Partition repository into reviewable audit units")
+        print("  diff-packet [args...]         Build a bounded diff-review packet for a change")
+        print("  validate <findings.json>      Validate findings against report-schema.json")
+        return 0
+
+    if argv and argv[0] in ("advise", "plan-units", "diff-packet", "validate"):
+        _run_cf_audit(list(argv))
+
+    parser = build_parser()
 
     if not argv:
         parser.print_help()

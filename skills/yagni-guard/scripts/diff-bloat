@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""diff-bloat: zero-dependency (stdlib only) over-engineering detector.
+
+  diff-bloat diff [--repo DIR] [--base REF] [--staged] [--json]
+  diff-bloat scan <path> [--json]
+
+Scores 0-100 (LEAN >= 80, REVIEW 55-79, BLOATED < 55) with [SEEN: file:line] evidence.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+CODE_EXT = (".ts", ".tsx", ".js", ".mjs", ".cjs", ".py", ".rs", ".go")
+SKIP_DIRS = {".git", "node_modules", "dist", "build", "target", "__pycache__", ".venv", "venv"}
+FUNC_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:async\s+)?(?:def\s+\w+|function\s*\*?\s*\w+|fn\s+\w+|func\s+(?:\(\w+\s+\*?\w+\)\s*)?\w+)"
+)
+SPEC_RE = re.compile(r"for later|future-proof|in case we ever|placeholder for future|might need (?:this )?later|just in case", re.I)
+DEP_FILES = ("package.json", "pyproject.toml", "Cargo.toml", "requirements.txt")
+FUNC_LIMIT_DIFF = 60
+FUNC_LIMIT_SCAN = 80
+NEST_LIMIT = 5
+
+
+def indent_levels(line):
+    expanded = line.expandtabs(4)
+    return (len(expanded) - len(expanded.lstrip(" "))) // (4 if "\t" in line else 2 if line.startswith("  ") and not line.startswith("    ") else 4)
+
+
+def nest_depth(line):
+    expanded = line.expandtabs(4)
+    return (len(expanded) - len(expanded.lstrip(" "))) // 4
+
+
+def analyze_lines(path, numbered, func_limit):
+    """numbered: list of (lineno, text). Returns findings."""
+    findings = []
+    starts = [(n, t) for n, t in numbered if FUNC_RE.match(t)]
+    for i, (n, t) in enumerate(starts):
+        base = nest_depth(t)
+        length = 1
+        for n2, t2 in numbered:
+            if n2 <= n:
+                continue
+            if t2.strip() and nest_depth(t2) <= base and not t2.strip().startswith((")", "}", "]", "else", "elif", "except", "finally")):
+                break
+            length += 1
+        if length > func_limit:
+            findings.append({"kind": "oversized-function", "file": path, "line": n, "detail": f"{length} lines (> {func_limit})", "penalty": 8})
+    prev_deep = False
+    for n, t in numbered:
+        deep = bool(t.strip()) and nest_depth(t) >= NEST_LIMIT and not t.strip().startswith(("//", "#", "*"))
+        if deep and not prev_deep:  # one finding per contiguous deep block
+            findings.append({"kind": "deep-nesting", "file": path, "line": n, "detail": f"indent level {nest_depth(t)} (>= {NEST_LIMIT})", "penalty": 3})
+        prev_deep = deep or (prev_deep and not t.strip())
+        if SPEC_RE.search(t):
+            findings.append({"kind": "speculative-code", "file": path, "line": n, "detail": t.strip()[:90], "penalty": 4})
+    return findings
+
+
+KIND_CAP = 30  # no single signal kind may cost more than this
+
+
+def score_and_verdict(findings, extra=0):
+    per_kind = {}
+    for f in findings:
+        per_kind[f["kind"]] = per_kind.get(f["kind"], 0) + f["penalty"]
+    s = max(0, 100 - sum(min(v, KIND_CAP) for v in per_kind.values()) - extra)
+    return s, ("LEAN" if s >= 80 else "REVIEW" if s >= 55 else "BLOATED")
+
+
+def git(repo, *args):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"diff-bloat: git {' '.join(args)} failed: {r.stderr.strip()}")
+    return r.stdout
+
+
+def cmd_diff(a):
+    repo = os.path.abspath(a.repo)
+    if a.base:
+        spec = ["diff", "-U0", f"{a.base}...HEAD"]
+    elif a.staged:
+        spec = ["diff", "-U0", "--staged"]
+    else:
+        spec = ["diff", "-U0", "HEAD"]
+    raw = git(repo, *spec)
+    added = deleted = 0
+    files = {}
+    cur = None
+    lineno = 0
+    for ln in raw.splitlines():
+        if ln.startswith("+++ b/"):
+            cur = ln[6:]
+            files.setdefault(cur, [])
+        elif ln.startswith("+++ "):
+            cur = None
+        elif ln.startswith("@@"):
+            m = re.search(r"\+(\d+)", ln)
+            lineno = int(m.group(1)) if m else 0
+        elif ln.startswith("+") and not ln.startswith("+++"):
+            added += 1
+            if cur is not None:
+                files[cur].append((lineno, ln[1:]))
+            lineno += 1
+        elif ln.startswith("-") and not ln.startswith("---"):
+            deleted += 1
+    findings = []
+    for path, numbered in files.items():
+        base_name = os.path.basename(path)
+        if base_name in DEP_FILES:
+            for n, t in numbered:
+                if re.search(r'"[\w@/.-]+"\s*:\s*"[\^~*\d]', t) or re.match(r"\s*[\w.-]+\s*=\s*[\"{\d]", t) or re.match(r"[\w.-]+[=<>~]", t.strip()):
+                    findings.append({"kind": "new-dependency", "file": path, "line": n, "detail": t.strip()[:90], "penalty": 6})
+        elif path.endswith(CODE_EXT):
+            findings += analyze_lines(path, numbered, FUNC_LIMIT_DIFF)
+            body = "\n".join(t for _, t in numbered)
+            for i, (n, t) in enumerate(numbered):
+                m = re.match(r"\s*(?:export\s+)?(?:async\s+)?(?:def|function|const|fn|func)\s+(\w+)", t)
+                if not m:
+                    continue
+                # tiny helper: the next definition (or end of hunk) is within 4 added lines
+                nxt = next((j for j in range(i + 1, len(numbered)) if FUNC_RE.match(numbered[j][1])), len(numbered))
+                if nxt - i <= 4 and len(re.findall(r"\b%s\b" % re.escape(m.group(1)), body)) == 1:
+                    findings.append({"kind": "single-use-wrapper", "file": path, "line": n, "detail": f"'{m.group(1)}' is a tiny helper never reused in the diff", "penalty": 3})
+    net = added - deleted
+    extra = 10 if net > 400 else 5 if net > 200 else 0
+    sc, verdict = score_and_verdict(findings, extra)
+    return {"mode": "diff", "added": added, "deleted": deleted, "net": net, "files": len(files), "score": sc, "verdict": verdict, "findings": findings}
+
+
+def cmd_scan(a):
+    target = os.path.abspath(a.path)
+    paths = []
+    if os.path.isfile(target):
+        paths = [target]
+    else:
+        for dp, dn, fn in os.walk(target):
+            dn[:] = [d for d in dn if d not in SKIP_DIRS]
+            paths += [os.path.join(dp, f) for f in fn if f.endswith(CODE_EXT)]
+    findings = []
+    for p in paths:
+        try:
+            with open(p, encoding="utf-8", errors="ignore") as fh:
+                numbered = list(enumerate(fh.read().splitlines(), 1))
+        except OSError:
+            continue
+        findings += analyze_lines(os.path.relpath(p, os.getcwd()), numbered, FUNC_LIMIT_SCAN)
+    sc, verdict = score_and_verdict(findings)
+    return {"mode": "scan", "files": len(paths), "score": sc, "verdict": verdict, "findings": findings}
+
+
+def render(res, as_json):
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return
+    if res["mode"] == "diff":
+        print(f"diff-bloat diff: +{res['added']} -{res['deleted']} (net {res['net']:+d}) across {res['files']} file(s)")
+    else:
+        print(f"diff-bloat scan: {res['files']} file(s)")
+    print(f"Minimalism Score: {res['score']}/100  Verdict: {res['verdict']}")
+    for f in res["findings"][:50]:
+        print(f"  [SEEN: {f['file']}:{f['line']}] {f['kind']}: {f['detail']}")
+    if len(res["findings"]) > 50:
+        print(f"  ... +{len(res['findings']) - 50} more (use --json)")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="diff-bloat", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("diff")
+    d.add_argument("--repo", default=".")
+    d.add_argument("--base")
+    d.add_argument("--staged", action="store_true")
+    d.add_argument("--json", action="store_true")
+    s = sub.add_parser("scan")
+    s.add_argument("path")
+    s.add_argument("--json", action="store_true")
+    a = p.parse_args()
+    res = cmd_diff(a) if a.cmd == "diff" else cmd_scan(a)
+    render(res, a.json)
+    sys.exit(0 if res["verdict"] != "BLOATED" else 1)
+
+
+if __name__ == "__main__":
+    main()

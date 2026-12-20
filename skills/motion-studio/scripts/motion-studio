@@ -1,0 +1,876 @@
+#!/usr/bin/env node
+/**
+ * motion-studio: Zero-dependency, zero-telemetry deterministic HTML -> MP4 renderer.
+ *
+ * Uses Node >= 22 built-ins only (http, fs, child_process, WebSocket, fetch) + Chromium CDP + ffmpeg.
+ * Implements HyperFrames-compatible deterministic timeline stepping (`window.__motion.seek(t)`
+ * and `window.__timelines`).
+ *
+ * Commands:
+ *   doctor  [--json]
+ *   init    <dir> [--preset landscape|vertical|square] [--title "..."] [--subtitle "..."] [--duration 6] [--fps 30]
+ *   check   <dir-or-html> [--json]
+ *   preview <dir-or-html> --out <out-dir> [--at 0,25%,50%,75%,100%] [--width W --height H] [--json]
+ *   render  <dir-or-html> --out <video.mp4> [--fps 30] [--width W --height H] [--duration S] [--encoder auto|x264|nvenc] [--crf 18] [--no-check] [--json]
+ */
+
+import { spawn, execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, extname, join, resolve } from "node:path";
+
+const PRESETS = {
+  landscape: { width: 1920, height: 1080 },
+  vertical: { width: 1080, height: 1920 },
+  square: { width: 1080, height: 1080 },
+};
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".ttf": "font/ttf",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+};
+
+const activeCleanups = new Set();
+function runCleanups() {
+  for (const fn of [...activeCleanups]) {
+    activeCleanups.delete(fn);
+    try { fn(); } catch {}
+  }
+}
+process.on("exit", runCleanups);
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => { runCleanups(); process.exit(130); });
+}
+
+function parseArgs(argv) {
+  const positionals = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq !== -1) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+      } else {
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("--")) {
+          flags[a.slice(2)] = next;
+          i++;
+        } else {
+          flags[a.slice(2)] = true;
+        }
+      }
+    } else if (a === "-h") {
+      flags.help = true;
+    } else {
+      positionals.push(a);
+    }
+  }
+  return { positionals, flags };
+}
+
+function findBinary(candidates) {
+  for (const name of candidates) {
+    if (!name) continue;
+    if (name.includes("/") && existsSync(name)) return name;
+    try {
+      const out = execFileSync("which", [name], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      if (out) return out.split("\n")[0];
+    } catch {}
+  }
+  return null;
+}
+
+function findChromium() {
+  if (process.env.CHROME_BIN && existsSync(process.env.CHROME_BIN)) {
+    return process.env.CHROME_BIN;
+  }
+  const cacheDir = join(homedir(), ".cache", "ms-playwright");
+  if (existsSync(cacheDir)) {
+    try {
+      const dirs = readdirSync(cacheDir)
+        .filter((d) => d.startsWith("chromium-"))
+        .sort()
+        .reverse();
+      for (const d of dirs) {
+        const base = join(cacheDir, d);
+        for (const sub of readdirSync(base).filter((s) => s.startsWith("chrome-linux"))) {
+          const candidate = join(base, sub, "chrome");
+          if (existsSync(candidate)) return candidate;
+        }
+      }
+    } catch {}
+  }
+  return findBinary(["chromium", "chromium-browser", "google-chrome"]);
+}
+
+function checkNvenc(ffmpegPath) {
+  if (!ffmpegPath) return false;
+  try {
+    const enc = execFileSync(ffmpegPath, ["-hide_banner", "-encoders"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (!enc.includes("h264_nvenc")) return false;
+    // Listed is not usable: prove it with a 1-frame test encode.
+    execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1", "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-"], {
+      stdio: "ignore",
+      timeout: 15000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveTarget(input) {
+  const abs = resolve(input);
+  if (!existsSync(abs)) throw new Error(`Target not found: ${abs}`);
+  const st = statSync(abs);
+  if (st.isDirectory()) {
+    const htmlPath = join(abs, "index.html");
+    if (!existsSync(htmlPath)) throw new Error(`Directory missing index.html: ${abs}`);
+    return { rootDir: abs, htmlPath, entryRel: "index.html" };
+  }
+  return { rootDir: dirname(abs), htmlPath: abs, entryRel: basename(abs) };
+}
+
+function readSceneMeta(html) {
+  const numAttr = (name) => {
+    const m = html.match(new RegExp(`data-${name}\\s*=\\s*["']([^"']+)["']`, "i"));
+    const n = m ? Number(m[1]) : NaN;
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  return {
+    duration: numAttr("duration"),
+    fps: numAttr("fps"),
+    width: numAttr("width"),
+    height: numAttr("height"),
+  };
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function usage() {
+  console.log(`motion-studio - Zero-dependency deterministic HTML -> MP4 renderer
+
+Usage:
+  motion-studio doctor [--json]
+  motion-studio init <dir> [--preset landscape|vertical|square] [--title "..."] [--subtitle "..."] [--duration 6] [--fps 30]
+  motion-studio check <dir-or-html> [--json]
+  motion-studio preview <dir-or-html> --out <out-dir> [--at 0,25%,50%,75%,100%] [--width W --height H] [--json]
+  motion-studio render <dir-or-html> --out <video.mp4> [--fps 30] [--width W --height H] [--duration S] [--encoder auto|x264|nvenc] [--crf 18] [--no-check] [--json]`);
+}
+
+function cmdDoctor(flags) {
+  const nodeMajor = Number(process.versions.node.split(".")[0]);
+  const chromium = findChromium();
+  const ffmpeg = findBinary(["ffmpeg"]);
+  const ffprobe = findBinary(["ffprobe"]);
+  const nvenc = checkNvenc(ffmpeg);
+  const hasWebSocket = typeof globalThis.WebSocket === "function";
+
+  const report = {
+    ok: nodeMajor >= 22 && Boolean(chromium) && Boolean(ffmpeg) && Boolean(ffprobe) && hasWebSocket,
+    node: { version: process.version, ok: nodeMajor >= 22, webSocket: hasWebSocket },
+    chromium: { path: chromium, ok: Boolean(chromium) },
+    ffmpeg: { path: ffmpeg, ok: Boolean(ffmpeg), nvenc },
+    ffprobe: { path: ffprobe, ok: Boolean(ffprobe) },
+  };
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`motion-studio doctor`);
+    console.log(`  [${report.node.ok ? "ok" : "FAIL"}] Node ${report.node.version} (requires >=22, WebSocket=${hasWebSocket})`);
+    console.log(`  [${report.chromium.ok ? "ok" : "FAIL"}] Chromium: ${chromium || "not found"}`);
+    console.log(`  [${report.ffmpeg.ok ? "ok" : "FAIL"}] ffmpeg: ${ffmpeg || "not found"} (h264_nvenc=${nvenc})`);
+    console.log(`  [${report.ffprobe.ok ? "ok" : "FAIL"}] ffprobe: ${ffprobe || "not found"}`);
+  }
+  process.exit(report.ok ? 0 : 1);
+}
+
+function cmdInit(positionals, flags) {
+  const dir = positionals[0];
+  if (!dir) { console.error("init requires <dir>"); process.exit(2); }
+  const presetName = typeof flags.preset === "string" ? flags.preset : "landscape";
+  const preset = PRESETS[presetName];
+  if (!preset) { console.error(`Unknown preset: ${presetName} (use landscape|vertical|square)`); process.exit(2); }
+  const width = Number(flags.width || preset.width);
+  const height = Number(flags.height || preset.height);
+  const duration = Number(flags.duration || 6);
+  const fps = Number(flags.fps || 30);
+  const title = typeof flags.title === "string" ? flags.title : "Product Launch";
+  const subtitle = typeof flags.subtitle === "string" ? flags.subtitle : "Deterministic motion rendered locally";
+
+  const outDir = resolve(dir);
+  mkdirSync(join(outDir, "assets"), { recursive: true });
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=${width}, height=${height}, initial-scale=1" />
+  <title>${escapeHtml(title)}</title>
+  <link rel="stylesheet" href="scene.css" />
+</head>
+<body>
+  <main id="root" data-composition-id="root" data-duration="${duration}" data-fps="${fps}" data-width="${width}" data-height="${height}">
+    <div id="bg-layer" class="clip" data-start="0" data-duration="${duration}">
+      <div class="horizon"></div>
+      <div class="grid-plane"></div>
+    </div>
+    <section id="title-stage" class="clip safe-title" data-start="0" data-duration="${duration}">
+      <div id="accent-bar" class="accent-bar"></div>
+      <h1 id="headline" class="headline">${escapeHtml(title)}</h1>
+      <p id="subhead" class="subhead">${escapeHtml(subtitle)}</p>
+      <div id="progress-track" class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+    </section>
+  </main>
+  <script src="timeline.js"></script>
+</body>
+</html>
+`;
+
+  const css = `:root {
+  --bg-canvas: #0b0d12;
+  --bg-surface: #141923;
+  --text-primary: #f5f7fa;
+  --text-secondary: #9aa6b8;
+  --accent: #3b82f6;
+  --border-subtle: rgba(245, 247, 250, 0.12);
+  --t: 0;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: ${width}px;
+  height: ${height}px;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+#root {
+  position: relative;
+  width: ${width}px;
+  height: ${height}px;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.clip { position: absolute; inset: 0; }
+
+#bg-layer { background: radial-gradient(circle at 70% 30%, #172136 0%, #0b0d12 62%); }
+
+.grid-plane {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, rgba(245,247,250,0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(245,247,250,0.035) 1px, transparent 1px);
+  background-size: 96px 96px;
+  transform: translate3d(0, 0, 0);
+}
+
+.horizon {
+  position: absolute;
+  left: -10%;
+  right: -10%;
+  bottom: 18%;
+  height: 1px;
+  background: var(--border-subtle);
+}
+
+/* 80% title-safe zone */
+.safe-title {
+  inset: 10%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 24px;
+}
+
+.accent-bar {
+  width: 96px;
+  height: 6px;
+  background: var(--accent);
+  border-radius: 3px;
+  transform-origin: left center;
+}
+
+.headline {
+  font-size: ${presetName === "vertical" ? "84px" : "96px"};
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.04;
+  max-width: 14ch;
+  color: var(--text-primary);
+}
+
+.subhead {
+  font-size: ${presetName === "vertical" ? "34px" : "32px"};
+  font-weight: 400;
+  line-height: 1.35;
+  max-width: 34ch;
+  color: var(--text-secondary);
+}
+
+.progress-track {
+  margin-top: 24px;
+  width: 420px;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(245, 247, 250, 0.14);
+  overflow: hidden;
+}
+
+.progress-fill {
+  width: 100%;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left center;
+  transform: scaleX(0);
+}
+`;
+
+  const js = `// Deterministic timeline driver: zero timers, zero Date.now(), zero Math.random().
+(function () {
+  const root = document.getElementById("root");
+  const duration = Number(root.dataset.duration || ${duration});
+  const fps = Number(root.dataset.fps || ${fps});
+  const width = Number(root.dataset.width || ${width});
+  const height = Number(root.dataset.height || ${height});
+
+  const bar = document.getElementById("accent-bar");
+  const headline = document.getElementById("headline");
+  const subhead = document.getElementById("subhead");
+  const fill = document.getElementById("progress-fill");
+  const grid = document.querySelector(".grid-plane");
+
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  const easeOutExpo = (x) => (x >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp01(x)));
+  const span = (t, start, len) => clamp01((t - start) / len);
+
+  function seek(rawTime) {
+    const t = Math.max(0, Math.min(duration, Number(rawTime) || 0));
+    const p = duration > 0 ? t / duration : 1;
+    document.documentElement.style.setProperty("--t", String(t));
+
+    // Exit fade in final 12% of the clip
+    const out = t > duration * 0.88 ? 1 - easeOutExpo(span(t, duration * 0.88, duration * 0.12)) : 1;
+
+    const barP = easeOutExpo(span(t, 0.05, 0.55));
+    bar.style.transform = \`scaleX(\${barP.toFixed(4)})\`;
+    bar.style.opacity = String(out.toFixed(4));
+
+    const headP = easeOutExpo(span(t, 0.12, 0.7));
+    headline.style.opacity = String((headP * out).toFixed(4));
+    headline.style.transform = \`translate3d(0, \${((1 - headP) * 36).toFixed(2)}px, 0)\`;
+
+    const subP = easeOutExpo(span(t, 0.28, 0.7));
+    subhead.style.opacity = String((subP * out).toFixed(4));
+    subhead.style.transform = \`translate3d(0, \${((1 - subP) * 24).toFixed(2)}px, 0)\`;
+
+    fill.style.transform = \`scaleX(\${p.toFixed(4)})\`;
+    grid.style.transform = \`translate3d(0, \${(-p * 32).toFixed(2)}px, 0)\`;
+  }
+
+  window.__motion = { duration, fps, width, height, seek };
+  window.__timelines = {
+    root: {
+      time: seek,
+      seek,
+      progress: (p) => seek(clamp01(p) * duration),
+    },
+  };
+
+  // Show hero frame cleanly if opened directly in a browser
+  seek(0);
+})();
+`;
+
+  writeFileSync(join(outDir, "index.html"), html, "utf8");
+  writeFileSync(join(outDir, "scene.css"), css, "utf8");
+  writeFileSync(join(outDir, "timeline.js"), js, "utf8");
+
+  if (flags.json) {
+    console.log(JSON.stringify({ ok: true, dir: outDir, preset: presetName, width, height, duration, fps }));
+  } else {
+    console.log(`Initialized motion-studio project (${presetName} ${width}x${height} @ ${fps}fps, ${duration}s): ${outDir}`);
+  }
+}
+
+function runCheck(input) {
+  const { rootDir, htmlPath } = resolveTarget(input);
+  const html = readFileSync(htmlPath, "utf8");
+  const issues = [];
+  const add = (level, rule, file, line, message, fix) => issues.push({ level, rule, file, line, message, fix });
+  const lineOf = (text, idx) => text.slice(0, Math.max(0, idx)).split("\n").length;
+
+  const meta = readSceneMeta(html);
+  if (!meta.duration) {
+    add("error", "missing-duration", htmlPath, 1, "Root element is missing positive data-duration attribute.", 'Add data-duration="6" to #root.');
+  }
+
+  // Collect linked local CSS/JS plus inline blocks
+  const jsFiles = [];
+  const cssFiles = [];
+  for (const m of html.matchAll(/<script\b[^>]*src=["']([^"']+)["']/gi)) {
+    const src = m[1];
+    if (/^https?:\/\//i.test(src)) {
+      add("warn", "external-script", htmlPath, lineOf(html, m.index), `External script URL: ${src}`, "Bundle scripts locally under assets/ for deterministic offline renders.");
+    } else {
+      const full = join(rootDir, src);
+      if (!existsSync(full)) add("error", "missing-asset", htmlPath, lineOf(html, m.index), `Missing script file: ${src}`, `Create ${src} or fix path.`);
+      else jsFiles.push({ path: full, text: readFileSync(full, "utf8") });
+    }
+  }
+  for (const m of html.matchAll(/<script\b(?![^>]*src=)[^>]*>([\s\S]*?)<\/script>/gi)) {
+    jsFiles.push({ path: htmlPath, text: m[1], offset: lineOf(html, m.index) - 1 });
+  }
+  for (const m of html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["']/gi)) {
+    const href = m[1];
+    if (/^https?:\/\//i.test(href)) {
+      add("warn", "external-stylesheet", htmlPath, lineOf(html, m.index), `External stylesheet URL: ${href}`, "Self-host fonts/CSS under assets/ for deterministic offline renders.");
+    } else {
+      const full = join(rootDir, href);
+      if (!existsSync(full)) add("error", "missing-asset", htmlPath, lineOf(html, m.index), `Missing stylesheet file: ${href}`, `Create ${href} or fix path.`);
+      else cssFiles.push({ path: full, text: readFileSync(full, "utf8") });
+    }
+  }
+  for (const m of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+    cssFiles.push({ path: htmlPath, text: m[1], offset: lineOf(html, m.index) - 1 });
+  }
+
+  // Verify local assets/... refs & audio ids
+  for (const m of html.matchAll(/(?:src|href)=["'](assets\/[^"'#?]+)["']/gi)) {
+    const asset = m[1];
+    if (!existsSync(join(rootDir, asset))) {
+      add("error", "missing-asset", htmlPath, lineOf(html, m.index), `Missing asset referenced: ${asset}`, `Add ${asset} or update the reference.`);
+    }
+  }
+  for (const m of html.matchAll(/<audio\b([^>]*)>/gi)) {
+    if (!/\bid\s*=/i.test(m[1])) {
+      add("error", "audio-missing-id", htmlPath, lineOf(html, m.index), "<audio> element is missing an id attribute.", 'Add a unique id="..." to every <audio> element.');
+    }
+  }
+
+  // Check timeline registration
+  const allJs = jsFiles.map((f) => f.text).join("\n");
+  if (!/window\.__timelines|window\.__motion|window\.__seek/.test(allJs)) {
+    add("error", "missing-timeline", htmlPath, 1, "No deterministic timeline registered (window.__timelines or window.__motion).", "Register window.__motion = { duration, fps, width, height, seek(t) }.");
+  }
+
+  // Non-deterministic JS checks
+  const bannedJs = [
+    ["Date.now(", /\bDate\.now\s*\(/],
+    ["performance.now(", /\bperformance\.now\s*\(/],
+    ["Math.random(", /\bMath\.random\s*\(/],
+    ["setInterval(", /\bsetInterval\s*\(/],
+    ["setTimeout(", /\bsetTimeout\s*\(/],
+  ];
+  for (const f of jsFiles) {
+    const lines = f.text.split("\n");
+    lines.forEach((ln, idx) => {
+      const trimmed = ln.trim();
+      if (trimmed.startsWith("//") || trimmed.includes("motion-allow")) return;
+      for (const [label, re] of bannedJs) {
+        if (re.test(ln)) {
+          add("error", "non-deterministic-js", f.path, (f.offset || 0) + idx + 1, `Non-deterministic call ${label} found in scene JS.`, "Drive all animation strictly from timeline time t (or add /* motion-allow */ if safe).");
+        }
+      }
+    });
+  }
+
+  // CSS motion hygiene checks
+  for (const f of cssFiles) {
+    const lines = f.text.split("\n");
+    lines.forEach((ln, idx) => {
+      if (/\btransition\s*:\s*all\b/i.test(ln)) {
+        add("error", "css-transition-all", f.path, (f.offset || 0) + idx + 1, "CSS uses 'transition: all'.", "Name explicit properties or drive transform/opacity from timeline.js.");
+      }
+      if (/\btransition(?:-[a-z]+)?\s*:[^;]*\b(left|top|width|height)\b/i.test(ln)) {
+        add("error", "css-layout-transition", f.path, (f.offset || 0) + idx + 1, "CSS transitions layout property (left/top/width/height).", "Animate transform/opacity instead of layout properties.");
+      }
+    });
+  }
+
+  const errors = issues.filter((i) => i.level === "error").length;
+  const warnings = issues.filter((i) => i.level === "warn").length;
+  return { ok: errors === 0, htmlPath, meta, errors, warnings, issues };
+}
+
+function cmdCheck(positionals, flags) {
+  if (!positionals[0]) { console.error("check requires <dir-or-html>"); process.exit(2); }
+  const res = runCheck(positionals[0]);
+  if (flags.json) {
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    console.log(`motion-studio check: ${res.htmlPath} (${res.errors} error(s), ${res.warnings} warning(s))`);
+    for (const i of res.issues) {
+      console.log(`  [${i.level.toUpperCase()}] [SEEN: ${i.file}:${i.line}] ${i.rule}: ${i.message}`);
+      console.log(`    Fix: ${i.fix}`);
+    }
+  }
+  process.exit(res.ok ? 0 : 1);
+}
+
+function parseTimestamps(raw, duration) {
+  const tokens = (raw || "0,25%,50%,75%,100%").split(",").map((s) => s.trim()).filter(Boolean);
+  return tokens.map((tok) => {
+    if (tok.endsWith("%")) {
+      const pct = Number(tok.slice(0, -1));
+      if (!Number.isFinite(pct)) throw new Error(`Invalid percent timestamp: ${tok}`);
+      return Math.max(0, Math.min(duration, (pct / 100) * duration));
+    }
+    const sec = Number(tok.replace(/s$/i, ""));
+    if (!Number.isFinite(sec)) throw new Error(`Invalid timestamp: ${tok}`);
+    return Math.max(0, Math.min(duration, sec));
+  });
+}
+
+async function startStaticServer(rootDir) {
+  const server = createServer((req, res) => {
+    const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+    if (urlPath === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+    const rel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
+    const full = resolve(rootDir, rel);
+    if (!full.startsWith(resolve(rootDir))) { res.writeHead(403); res.end("Forbidden"); return; }
+    if (!existsSync(full) || statSync(full).isDirectory()) { res.writeHead(404); res.end("Not found"); return; }
+    const mime = MIME[extname(full).toLowerCase()] || "application/octet-stream";
+    res.writeHead(200, { "Content-Type": mime, "Cache-Control": "no-store" });
+    res.end(readFileSync(full));
+  });
+  await new Promise((res, rej) => {
+    server.once("error", rej);
+    server.listen(0, "127.0.0.1", res);
+  });
+  const addr = server.address();
+  const close = () => { try { server.close(); } catch {} };
+  activeCleanups.add(close);
+  return { url: `http://127.0.0.1:${addr.port}`, close };
+}
+
+async function launchChromiumCdp(width, height) {
+  const bin = findChromium();
+  if (!bin) throw new Error("Chromium binary not found (set CHROME_BIN or install chromium).");
+
+  const profileDir = mkdtempSync(join(tmpdir(), "motion-studio-chrome-"));
+  const args = [
+    "--headless=new",
+    `--user-data-dir=${profileDir}`,
+    "--remote-debugging-port=0",
+    "--no-sandbox",
+    "--disable-crash-reporter",
+    "--disable-breakpad",
+    "--no-first-run",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--hide-scrollbars",
+    "--mute-audio",
+    `--window-size=${width},${height}`,
+    "about:blank",
+  ];
+  const proc = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
+  const kill = () => {
+    try { proc.kill("SIGKILL"); } catch {}
+    try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
+  };
+  activeCleanups.add(kill);
+
+  const wsUrl = await new Promise((res, rej) => {
+    let buf = "";
+    const timer = setTimeout(() => rej(new Error(`Timed out waiting for Chromium DevTools URL. stderr: ${buf.slice(0, 400)}`)), 15000);
+    proc.stderr.setEncoding("utf8");
+    proc.stderr.on("data", (chunk) => {
+      buf += chunk;
+      const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) { clearTimeout(timer); res(m[1]); }
+    });
+    proc.once("exit", (code) => {
+      clearTimeout(timer);
+      rej(new Error(`Chromium exited early with code ${code}. stderr: ${buf.slice(0, 500)}`));
+    });
+  });
+
+  // Fetch first page target websocket
+  const httpBase = wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "");
+  const targets = await (await fetch(`${httpBase}/json/list`)).json();
+  const pageTarget = targets.find((t) => t.type === "page") || targets[0];
+  if (!pageTarget?.webSocketDebuggerUrl) throw new Error("No Chromium page target available.");
+
+  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+  await new Promise((res, rej) => {
+    ws.addEventListener("open", res, { once: true });
+    ws.addEventListener("error", () => rej(new Error("CDP WebSocket failed to connect.")), { once: true });
+  });
+
+  let nextId = 1;
+  const pending = new Map();
+  const listeners = new Map();
+
+  ws.addEventListener("message", (ev) => {
+    const msg = JSON.parse(String(ev.data));
+    if (msg.id && pending.has(msg.id)) {
+      const { res, rej } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
+      else res(msg.result);
+    } else if (msg.method && listeners.has(msg.method)) {
+      for (const fn of [...listeners.get(msg.method)]) fn(msg.params);
+    }
+  });
+
+  const send = (method, params = {}) => new Promise((res, rej) => {
+    const id = nextId++;
+    pending.set(id, { res, rej });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+
+  const waitEvent = (method, timeoutMs = 15000) => new Promise((res, rej) => {
+    const timer = setTimeout(() => { cleanup(); rej(new Error(`Timed out waiting for CDP event ${method}`)); }, timeoutMs);
+    const fn = (params) => { clearTimeout(timer); cleanup(); res(params); };
+    const cleanup = () => {
+      const set = listeners.get(method);
+      if (set) { set.delete(fn); if (!set.size) listeners.delete(method); }
+    };
+    if (!listeners.has(method)) listeners.set(method, new Set());
+    listeners.get(method).add(fn);
+  });
+
+  const close = () => {
+    try { ws.close(); } catch {}
+    kill();
+    activeCleanups.delete(kill);
+  };
+  return { send, waitEvent, close };
+}
+
+async function preparePage(cdp, url, width, height) {
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width,
+    height,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  const loaded = cdp.waitEvent("Page.loadEventFired", 15000);
+  await cdp.send("Page.navigate", { url });
+  await loaded;
+  await cdp.send("Runtime.evaluate", {
+    expression: "document.fonts && document.fonts.ready ? document.fonts.ready.then(() => true) : true",
+    awaitPromise: true,
+    returnByValue: true,
+  });
+}
+
+async function seekAndCapture(cdp, t) {
+  await cdp.send("Runtime.evaluate", {
+    expression: `(async () => {
+      const t = ${Number(t)};
+      if (window.__motion && typeof window.__motion.seek === "function") {
+        window.__motion.seek(t);
+      } else if (window.__timelines) {
+        for (const tl of Object.values(window.__timelines)) {
+          if (tl && typeof tl.time === "function") tl.time(t);
+          else if (tl && typeof tl.seek === "function") tl.seek(t);
+        }
+      } else if (typeof window.__seek === "function") {
+        window.__seek(t);
+      }
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return true;
+    })()`,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  const { data } = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true });
+  return Buffer.from(data, "base64");
+}
+
+async function cmdPreview(positionals, flags) {
+  const input = positionals[0];
+  const outDir = flags.out;
+  if (!input || typeof outDir !== "string") {
+    console.error("usage: motion-studio preview <dir-or-html> --out <out-dir> [--at 0,25%,50%,75%,100%]");
+    process.exit(2);
+  }
+  const { rootDir, htmlPath, entryRel } = resolveTarget(input);
+  const meta = readSceneMeta(readFileSync(htmlPath, "utf8"));
+  const width = Number(flags.width || meta.width || 1920);
+  const height = Number(flags.height || meta.height || 1080);
+  const duration = Number(flags.duration || meta.duration || 6);
+  const times = parseTimestamps(typeof flags.at === "string" ? flags.at : null, duration);
+
+  const absOut = resolve(outDir);
+  mkdirSync(absOut, { recursive: true });
+
+  const srv = await startStaticServer(rootDir);
+  const cdp = await launchChromiumCdp(width, height);
+  const frames = [];
+  try {
+    await preparePage(cdp, `${srv.url}/${entryRel}`, width, height);
+    for (let i = 0; i < times.length; i++) {
+      const t = times[i];
+      const png = await seekAndCapture(cdp, t);
+      const file = join(absOut, `frame_${String(i).padStart(2, "0")}_${t.toFixed(2)}s.png`);
+      writeFileSync(file, png);
+      frames.push({ index: i, t: Number(t.toFixed(3)), file, bytes: png.length });
+    }
+  } finally {
+    cdp.close();
+    srv.close();
+    activeCleanups.delete(srv.close);
+  }
+
+  const out = { ok: true, width, height, duration, frames };
+  if (flags.json) console.log(JSON.stringify(out, null, 2));
+  else {
+    console.log(`Captured ${frames.length} preview frame(s) -> ${absOut}`);
+    for (const f of frames) console.log(`  t=${f.t}s  ${f.file} (${f.bytes} bytes)`);
+  }
+}
+
+async function cmdRender(positionals, flags) {
+  const input = positionals[0];
+  const outFile = flags.out;
+  if (!input || typeof outFile !== "string") {
+    console.error("usage: motion-studio render <dir-or-html> --out <video.mp4> [--fps 30] [--width W --height H] [--duration S]");
+    process.exit(2);
+  }
+  if (!flags["no-check"]) {
+    const check = runCheck(input);
+    if (!check.ok) {
+      console.error(`render aborted: check failed with ${check.errors} error(s). Run \`motion-studio check ${input}\` or pass --no-check.`);
+      process.exit(1);
+    }
+  }
+
+  const ffmpegBin = findBinary(["ffmpeg"]);
+  const ffprobeBin = findBinary(["ffprobe"]);
+  if (!ffmpegBin || !ffprobeBin) throw new Error("ffmpeg and ffprobe are required for render.");
+
+  const { rootDir, htmlPath, entryRel } = resolveTarget(input);
+  const meta = readSceneMeta(readFileSync(htmlPath, "utf8"));
+  const width = Number(flags.width || meta.width || 1920);
+  const height = Number(flags.height || meta.height || 1080);
+  const duration = Number(flags.duration || meta.duration || 6);
+  const fps = Number(flags.fps || meta.fps || 30);
+  const crf = Number(flags.crf || 18);
+  const totalFrames = Math.max(1, Math.ceil(duration * fps));
+  const absOut = resolve(outFile);
+  mkdirSync(dirname(absOut), { recursive: true });
+
+  const requestedEnc = typeof flags.encoder === "string" ? flags.encoder : "auto";
+  const useNvenc = requestedEnc === "nvenc" || (requestedEnc === "auto" && checkNvenc(ffmpegBin));
+  const encArgs = useNvenc
+    ? ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", String(crf)]
+    : ["-c:v", "libx264", "-preset", "medium", "-crf", String(crf)];
+
+  const ffArgs = [
+    "-y",
+    "-f", "image2pipe",
+    "-vcodec", "png",
+    "-r", String(fps),
+    "-i", "-",
+    ...encArgs,
+    "-pix_fmt", "yuv420p",
+    "-movflags", "+faststart",
+    absOut,
+  ];
+
+  const ff = spawn(ffmpegBin, ffArgs, { stdio: ["pipe", "ignore", "pipe"] });
+  let ffErr = "";
+  ff.stderr.setEncoding("utf8");
+  ff.stderr.on("data", (d) => { ffErr += d; });
+
+  const srv = await startStaticServer(rootDir);
+  const cdp = await launchChromiumCdp(width, height);
+  try {
+    await preparePage(cdp, `${srv.url}/${entryRel}`, width, height);
+    for (let i = 0; i < totalFrames; i++) {
+      const t = Math.min(duration, i / fps);
+      const png = await seekAndCapture(cdp, t);
+      if (!ff.stdin.write(png)) {
+        await new Promise((res) => ff.stdin.once("drain", res));
+      }
+    }
+    ff.stdin.end();
+    const code = await new Promise((res) => ff.once("close", res));
+    if (code !== 0) {
+      throw new Error(`ffmpeg exited with code ${code}. stderr: ${ffErr.slice(-600)}`);
+    }
+  } finally {
+    cdp.close();
+    srv.close();
+    activeCleanups.delete(srv.close);
+  }
+
+  let probe = null;
+  try {
+    const raw = execFileSync(ffprobeBin, [
+      "-v", "error",
+      "-show_entries", "format=duration,size:stream=width,height,codec_name,r_frame_rate",
+      "-of", "json",
+      absOut,
+    ], { encoding: "utf8" });
+    probe = JSON.parse(raw);
+  } catch {}
+
+  const result = {
+    ok: true,
+    output: absOut,
+    encoder: useNvenc ? "h264_nvenc" : "libx264",
+    width,
+    height,
+    fps,
+    duration,
+    frames: totalFrames,
+    probe,
+  };
+  if (flags.json) console.log(JSON.stringify(result, null, 2));
+  else console.log(`Rendered ${totalFrames} frames (${width}x${height} @ ${fps}fps, ${result.encoder}) -> ${absOut}`);
+}
+
+async function main() {
+  const { positionals, flags } = parseArgs(process.argv.slice(2));
+  const cmd = positionals[0];
+  const rest = positionals.slice(1);
+  if (!cmd || flags.help || cmd === "help") { usage(); process.exit(0); }
+
+  if (cmd === "doctor") cmdDoctor(flags);
+  else if (cmd === "init") cmdInit(rest, flags);
+  else if (cmd === "check") cmdCheck(rest, flags);
+  else if (cmd === "preview") await cmdPreview(rest, flags);
+  else if (cmd === "render") await cmdRender(rest, flags);
+  else { console.error(`Unknown command: ${cmd}`); usage(); process.exit(2); }
+}
+
+main().catch((err) => {
+  console.error(`motion-studio error: ${err?.message || err}`);
+  process.exit(1);
+});

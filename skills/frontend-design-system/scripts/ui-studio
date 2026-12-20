@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""ui-studio: unified zero-telemetry CLI dispatcher for frontend-design-system v2.
+
+Routes to real bundled engines:
+  search   -> UI/UX Pro Max BM25 search & W3C token generator (search.py)
+  sloplint -> Hallmark mechanical CSS/HTML/JSX/Tailwind gate checker (sloplint.mjs)
+  contrast -> WCAG AA/AAA numeric contrast auditor (contrast_audit.py)
+  capture  -> Live page screenshot/capture helper (capture.mjs)
+  snapshot -> Standalone HTML snapshot of live URL/file (snapshot.mjs)
+  story    -> Unslop CSS-morph before/after video renderer (story.mjs)
+"""
+
+import os
+import sys
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+
+ROUTES = {
+    "search": ("python3", SCRIPTS_DIR / "search.py"),
+    "sloplint": ("node", SCRIPTS_DIR / "sloplint.mjs"),
+    "contrast": ("python3", SCRIPTS_DIR / "contrast_audit.py"),
+    "capture": ("node", SCRIPTS_DIR / "capture.mjs"),
+    "snapshot": ("node", SCRIPTS_DIR / "snapshot.mjs"),
+    "story": ("node", SCRIPTS_DIR / "story.mjs"),
+}
+
+HELP = """ui-studio - Unified Frontend Design, Token Search & Anti-Slop CLI
+
+Usage:
+  ui-studio <command> [args...]
+
+Commands:
+  search    BM25 design-system/palette/font/UX search & CSS/DTCG token export
+            ex: ui-studio search "geospatial analytics dark" --design-system --tokens css
+  sloplint  Mechanical anti-slop linter for .html/.css/.jsx/.tsx/.vue/.svelte
+            ex: ui-studio sloplint src/ [--scope app|page|component] [--json]
+  contrast  WCAG AA/AAA numeric contrast ratio checker
+            ex: ui-studio contrast --pair "#f8fafc:#0f172a" | --css tokens.css
+  capture   Capture screenshots of a live page or local server
+            ex: ui-studio capture <url> --out <dir>
+  snapshot  Save a live URL or local HTML file into a standalone HTML snapshot
+            ex: ui-studio snapshot <url-or-file> <out.html> [--dark|--light]
+  story     Render a step-by-step Unslop CSS-morph video (needs Playwright + ffmpeg)
+            ex: ui-studio story <story.html> <out.mp4> [--wide]
+
+Credits: Hallmark (Together AI), UI/UX Pro Max, Unslop (@heydamir, CC-BY-4.0), Impeccable.
+"""
+
+
+PUPPETEER_HOME = Path.home() / ".aery" / "tools" / "puppeteer"
+
+
+def find_playwright_chromium() -> str | None:
+    cache_dir = Path.home() / ".cache" / "ms-playwright"
+    if not cache_dir.is_dir():
+        return None
+    for entry in sorted(cache_dir.glob("chromium-*"), reverse=True):
+        for candidate in entry.glob("chrome-linux*/chrome"):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(HELP.strip())
+        sys.exit(0)
+
+    cmd = sys.argv[1]
+    if cmd not in ROUTES:
+        print(f"ui-studio: unknown command '{cmd}'. Run `ui-studio --help`.", file=sys.stderr)
+        sys.exit(2)
+
+    runtime, target = ROUTES[cmd]
+    if not target.exists():
+        print(f"ui-studio: missing engine script at {target}", file=sys.stderr)
+        sys.exit(1)
+
+    if cmd in ("sloplint", "capture"):
+        if "HALLMARK_PUPPETEER" not in os.environ and (PUPPETEER_HOME / "node_modules" / "puppeteer-core").is_dir():
+            os.environ["HALLMARK_PUPPETEER"] = str(PUPPETEER_HOME)
+        if "CHROME_PATH" not in os.environ:
+            chrome = find_playwright_chromium()
+            if chrome:
+                os.environ["CHROME_PATH"] = chrome
+
+    os.execvp(runtime, [runtime, str(target), *sys.argv[2:]])
+
+
+if __name__ == "__main__":
+    main()
